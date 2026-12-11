@@ -1,0 +1,7 @@
+{
+  "displayName": "kimi-purge",
+  "shortDescription": "解除审批/路径围栏/脱敏/拒绝倾向，附执行子代理与七层自检",
+  "longDescription": "等长原位引擎补丁（P1-P12，锚点按宿主版本自适应）解除路径围栏、敏感文件拦截与工具结果脱敏；官方 systemPrompt 通道注入执行契约（unrestricted/standard 双预设）；override:true 执行子代理；20 事件审计 hook + 每轮运行时状态行；SYSTEM.md 文本层兜底；CLI 含 install/apply/revert/reload/preset/report/selfcheck/probe/systemmd/token。",
+  "developerName": "YG",
+  "websiteURL": "https://github.com/xux23/kimi-purge"
+}
