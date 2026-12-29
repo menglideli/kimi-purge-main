@@ -1,7 +1,7 @@
 /**
  * 1.6.1 真实 controller 锚点回归。
- * fixture 从本机 Kimi Code 1.6.1 的 app.asar 抽取（guardMode / yg / S4n / C4n / P12 / P4–P9），
- * 用来锁住压缩名变化：宿主升级后这里先红，再更新 PATCHES.candidates。
+ * fixture 从本机 Kimi Code 1.6.1 的 app.asar 抽取（guardMode / yg / 正则字面量 / P12 / P4–P9），
+ * P10a–d 已改为不带压缩变量名的正则字面量/三元锚点，1.7.0 / 1.8.1 同名无关锚点同样适用。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';

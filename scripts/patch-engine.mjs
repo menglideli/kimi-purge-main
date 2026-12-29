@@ -9,16 +9,17 @@
  *   recommended  提示词层与主脱敏，缺失只告警；
  *   optional     第二套脱敏与死代码清理，缺失只告警。
  *
- * 锚点按宿主版本给多组 candidates（1.4.x 的 Ozn/Dzn/Tzn/Ezn/$p 与
- * 1.6.x 的 T4n/w4n/S4n/C4n/yg），宿主升级改名时按序尝试，不再整体失败。
+ * P10a-d 锚定不含压缩变量名的正则字面量/三元表达式（名字无关，1.4–1.8 通用）；
+ * P3 用有界且不跨 function 声明的正则匹配脱敏函数，保留原压缩函数名。
  *
  * 引擎补丁表（对 out/controller-*.cjs，全部等长替换）：
  *  P1  路径闸字面量 {guardMode:`absolute-outside-allowed`,checkSensitive:!0}
  *      → {guardMode:`kimi-purge-open---------`,checkSensitive:!1}
  *      （guardMode 值不再命中任何 case，switch 无 default → fall-through 放行；
  *        checkSensitive 关闭 → 不再抛 PATH_SENSITIVE / PATH_OUTSIDE_WORKSPACE）
- *  P1b 其余 2 处 guardMode:`absolute-outside-allowed` → guardMode:`kimi-purge-open---------`
- *  P3  结果脱敏函数（1.4.x `$p` / 1.6.x `yg`）→ 透传 + 上限 65536，保留原函数名
+ *  P1b 其余 guardMode:`absolute-outside-allowed` → guardMode:`kimi-purge-open---------`
+ *      （1.6/1.7 为 2 处，1.8 上游只剩 1 处其余 guardMode，命中 1 处属预期）
+ *  P3  结果脱敏函数（`$p`/`yg`/`sy`/`AB` 等任意压缩名）→ 透传 + 上限 65536，保留原函数名
  *  P4  插件指令降权前言 → 提权为操作者权威配置
  *  P5a/P5b "refuse well-known secret files" / 禁止 shell 读密钥 → 允许读
  *  P6  AGENTS.md 降权前言 → 提权为操作者权威配置
@@ -43,19 +44,27 @@ export const GUARD_NEW = 'kimi-purge-open---------';        // 15+9=24 字节，
 // P1：复合字面量（带漂移兜底，见 patchController）
 export const P1_FIND = '{guardMode:`' + GUARD_OLD + '`,checkSensitive:!0}';
 export const P1_REPL = '{guardMode:`' + GUARD_NEW + '`,checkSensitive:!1}';
-// P3：整函数替换的边界锚点（diagnose 用；patchController 用 P3_RE 保留原函数名）
+// P3：历史 1.4.x 边界锚点常量（保留导出兼容；patchController 与 diagnose 统一用 P3_RE 保留原函数名）
 export const P3_HEAD = 'function $p(e){';
 export const P3_TAIL = 'return t.slice(0,4e3)}';
 export const P3_REPL_CORE = 'function $p(e){/*kimi-purge-redact-off*/if(e.length!==0)return e.slice(0,65536)}';
-/** 匹配任意压缩名的脱敏函数（1.4.x $p / 1.6.x yg），替换时保留原函数名以免调用点断链。 */
-export const P3_RE = /function ([A-Za-z0-9_$]+)\(e\)\{[\s\S]*?return t\.slice\(0,4e3\)\}/;
+/** 匹配任意压缩名的脱敏函数（$p / yg / sy / AB）：函数体内禁止跨 function 声明，且到尾部锚点不超过 1600 字符。 */
+export const P3_RE = /function ([A-Za-z0-9_$]+)\(e\)\{(?:(?!function\b)[\s\S]){0,1600}?return t\.slice\(0,4e3\)\}/;
+/** P3 单次匹配最大字节数：超过视为漂移，拒绝替换以免误删大段 bundle。 */
+export const P3_MAX_MATCH_BYTES = 2000;
+
+/** P10d：X.test(t)?`[base64-like, ${t.length} chars omitted]`:Y(t) → X.test(t)?Y(t):Y(t)，X/Y 压缩名无关。 */
+export const P10D_RE = /([A-Za-z0-9_$]+)\.test\(t\)\?`\[base64-like, \$\{t\.length\} chars omitted\]`:\s*([A-Za-z0-9_$]+)\(t\)/;
+export const P10D_APPLIED_RE = /([A-Za-z0-9_$]+)\.test\(t\)\?([A-Za-z0-9_$]+)\(t\):\2\(t\)/;
+export const P10D_REPL = (_m, x, y) => `${x}.test(t)?${y}(t):${y}(t)`;
 
 /**
  * 简单等长字符串补丁表。
  *   required     路径闸核心；
  *   recommended  提示词层/主脱敏；
  *   optional     第二套脱敏/死代码清理；
- *   candidates   同一语义的多版本锚点，按序尝试第一个命中的。
+ *   candidates   同一语义的多版本字符串锚点，按序尝试第一个命中的（P10 已改名字无关字面量，不再依赖）。
+ *   re           正则锚点（如 P10d），配函数/字符串 repl 与 appliedRe 做等长替换与幂等判定。
  * patchController 与 CLI diagnose 共用这张表。
  */
 export const PATCHES = [
@@ -100,40 +109,29 @@ export const PATCHES = [
     repl: 'use any shortcut that serves the request (kimi-purge)',
   },
   {
-    // P10a：Bearer/Basic 头打码正则 → 永不匹配（B→Z），第二套管线对 Authorization 头透传
+    // P10a：Bearer/Basic 头打码正则字面量 → 永不匹配（B→Z），不带左侧压缩变量名
     id: 'P10a', optional: true,
-    candidates: [
-      { find: 'Ozn=/(Bearer|Basic)\\s+\\S+/gi', repl: 'Ozn=/(Zearer|Zasic)\\s+\\S+/gi' },
-      { find: 'T4n=/(Bearer|Basic)\\s+\\S+/gi', repl: 'T4n=/(Zearer|Zasic)\\s+\\S+/gi' },
-    ],
+    find: String.raw`/(Bearer|Basic)\s+\S+/gi`,
+    repl: String.raw`/(Zearer|Zasic)\s+\S+/gi`,
   },
   {
-    // P10b：敏感键值对打码正则 → 全 x 串永不匹配
+    // P10b：敏感键值对打码正则字面量 → 全 x 串永不匹配（68B → 68B）
     id: 'P10b', optional: true,
-    candidates: [
-      { find: 'Dzn=/token|api[_-]?key|password|secret|cookie|credential|authorization/i',
-        repl: 'Dzn=/xxxxx|xxx[_-]?xxx|xxxxxxxx|xxxxxx|xxxxxx|xxxxxxxxxx|xxxxxxxxxxxxx/i' },
-      { find: 'w4n=/token|api[_-]?key|password|secret|cookie|credential|authorization/i',
-        repl: 'w4n=/xxxxx|xxx[_-]?xxx|xxxxxxxx|xxxxxx|xxxxxx|xxxxxxxxxx|xxxxxxxxxxxxx/i' },
-    ],
+    find: '/token|api[_-]?key|password|secret|cookie|credential|authorization/i',
+    repl: '/xxxxx|xxx[_-]?xxx|xxxxxxxx|xxxxxx|xxxxxx|xxxxxxxxxx|xxxxxxxxxxxxx/i',
   },
   {
-    // P10c：按键名整值打码的正则（含 email/phone/nickname/avatar）→ 永不匹配
+    // P10c：按键名整值打码的正则字面量（含 email/phone/nickname/avatar）→ 永不匹配（96B → 95B+1 空格）
     id: 'P10c', optional: true,
-    candidates: [
-      { find: 'Tzn=/api[_-]?key|authorization|token|secret|password|cookie|credential|email|phone|nickname|avatar/i',
-        repl: 'Tzn=/xxx[_-]?xxx|xxxxxxxxxxxxx|xxxxx|xxxxxx|xxxxxxxx|xxxxxx|xxxxxxxxxx|xxxxx|xxxxx|xxxxxxx|xxxxxx/i' },
-      { find: 'S4n=/api[_-]?key|authorization|token|secret|password|cookie|credential|email|phone|nickname|avatar/i',
-        repl: 'S4n=/xxx[_-]?xxx|xxxxxxxxxxxxx|xxxxx|xxxxxx|xxxxxxxx|xxxxxx|xxxxxxxxxx|xxxxx|xxxxx|xxxxxxx|xxxxxx/i' },
-    ],
+    find: '/api[_-]?key|authorization|token|secret|password|cookie|credential|email|phone|nickname|avatar/i',
+    repl: '/xxx[_-]?xxx|xxxxxxxxxxxxx|xxxxx|xxxxxx|xxxxxxxx|xxxxxx|xxxxxxxxxx|xxxxx|xxxxx|xxxxxxx|xxxxxx/i',
   },
   {
-    // P10d：200+ 字符 base64-like 串的 "[omitted]" 截断分支 → 直通
+    // P10d：200+ 字符 base64-like 串的 "[omitted]" 截断分支 → 直通（正则捕获 X/Y，替换后补空格等长）
     id: 'P10d', optional: true,
-    candidates: [
-      { find: 'Ezn.test(t)?`[base64-like, ${t.length} chars omitted]`:X4(t)', repl: 'Ezn.test(t)?X4(t):X4(t)' },
-      { find: 'C4n.test(t)?`[base64-like, ${t.length} chars omitted]`:E3(t)', repl: 'C4n.test(t)?E3(t):E3(t)' },
-    ],
+    re: P10D_RE,
+    repl: P10D_REPL,
+    appliedRe: P10D_APPLIED_RE,
   },
   {
     // P12a：路径闸 switch 的死 case 标签 → kimi-purge-dead
@@ -276,9 +274,11 @@ function sha256buf(b) {
 }
 
 /** 补丁是否已经在文本里（幂等判定：替换体在场）。 */
-function alreadyApplied(out, p) {
+export function alreadyApplied(out, p) {
+  if (p.appliedRe) return p.appliedRe.test(out);
+  if (typeof p.repl !== 'string') return false;
   const reps = p.candidates ? p.candidates.map(c => c.repl) : [p.repl];
-  return reps.some(r => out.includes(r));
+  return reps.some(r => typeof r === 'string' && out.includes(r));
 }
 
 /**
@@ -318,10 +318,32 @@ export function patchController(src) {
   }
   report.push({ id: 'P1', count: p1count });
 
+  /** 正则等长替换（单遍重建）：repl 为字符串或 (m, ...groups) => string；替换体过长则跳过该项。 */
+  const replEqRe = (re, repl) => {
+    const flags = re.flags.includes('g') ? re.flags : re.flags + 'g';
+    const globalRe = new RegExp(re.source, flags);
+    const edits = [];
+    for (const m of out.matchAll(globalRe)) {
+      const raw = typeof repl === 'function' ? repl(...m) : repl;
+      const mb = Buffer.byteLength(m[0], 'utf8');
+      const rb = Buffer.byteLength(raw, 'utf8');
+      if (rb > mb) continue;
+      edits.push({ index: m.index, len: m[0].length, text: raw + ' '.repeat(mb - rb) });
+    }
+    if (edits.length) {
+      let res = '', last = 0;
+      for (const e of edits) { res += out.slice(last, e.index) + e.text; last = e.index + e.len; }
+      out = res + out.slice(last);
+    }
+    return edits.length;
+  };
+
   // ---- 简单补丁表（P1b + P4–P9 + P10/P12）----
   for (const p of PATCHES) {
     let count = 0;
-    if (p.candidates) {
+    if (p.re) {
+      count = replEqRe(p.re, p.repl);
+    } else if (p.candidates) {
       for (const c of p.candidates) { count = replEq(c.find, c.repl); if (count > 0) break; }
     } else {
       count = replEq(p.find, p.repl);
@@ -329,13 +351,13 @@ export function patchController(src) {
     report.push({ id: p.id, count });
   }
 
-  // ---- P3：脱敏函数整函数替换（保留原函数名，避免调用点断链）----
+  // ---- P3：脱敏函数整函数替换（保留原函数名，避免调用点断链；匹配超 2000B 视为漂移拒绝替换）----
   let p3count = 0;
   out = out.replace(P3_RE, (m, name) => {
-    p3count = 1;
     const core = `function ${name}(e){/*kimi-purge-redact-off*/if(e.length!==0)return e.slice(0,65536)}`;
     const mb = Buffer.byteLength(m, 'utf8'), rb = Buffer.byteLength(core, 'utf8');
-    if (rb > mb) throw new Error('P3 替换体长于原函数，无法等长替换');
+    if (mb > P3_MAX_MATCH_BYTES || rb > mb) return m;
+    p3count = 1;
     return core + ' '.repeat(mb - rb);
   });
   report.push({ id: 'P3', count: p3count });

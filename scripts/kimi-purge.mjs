@@ -503,13 +503,15 @@ function cmdDiagnose() {
     console.log(`controller 源：${asarPath} :: ${name} @${offset} (${size}B)`);
   } catch (e) { console.log('无法取得 controller 源: ' + e.message); return; }
 
-  // 锚点表：P1 + PATCHES（含多版本 candidates）+ P3 正则 + 4 个 marker —— 与 patchController 同源
+  // 锚点表：P1 + PATCHES（字符串 find/repl、candidates 或正则 re）+ P3 正则 + 4 个 marker —— 与 patchController 同源
   const anchors = [
     { id: 'P1', finds: [P1_FIND], repls: [P1_REPL] },
     ...PATCHES.map(p => ({
       id: p.id,
-      finds: p.candidates ? p.candidates.map(c => c.find) : [p.find],
-      repls: p.candidates ? p.candidates.map(c => c.repl) : [p.repl],
+      re: p.re || null,
+      appliedRe: p.appliedRe || null,
+      finds: p.re ? [] : p.candidates ? p.candidates.map(c => c.find) : [p.find],
+      repls: p.re || typeof p.repl !== 'string' ? [] : (p.candidates ? p.candidates.map(c => c.repl) : [p.repl]),
     })),
     { id: 'P3', re: P3_RE, repls: [MARKERS[1]] },
     ...MARKERS.map((m, i) => ({ id: 'marker-' + ['open', 'redact', 'authority', 'dead'][i], finds: [m], repls: [m], marker: true })),
@@ -517,21 +519,25 @@ function cmdDiagnose() {
   let drifted = 0;
   for (const a of anchors) {
     let status;
+    const applied = a.appliedRe ? a.appliedRe.test(ctrlSrc) : a.repls.some(r => ctrlSrc.includes(r));
     if (a.re) {
-      status = a.re.test(ctrlSrc) ? '命中' : a.repls.some(r => ctrlSrc.includes(r)) ? '已替换 ✔' : '漂移 ✘（宿主升级改了锚点，需更新补丁表）';
-      if (status.startsWith('漂移')) drifted++;
+      a.re.lastIndex = 0;
+      const m = ctrlSrc.match(a.re);
+      if (m) status = '命中 @' + m.index;
+      else if (applied) status = '已替换 ✔';
+      else { status = '漂移 ✘（宿主升级改了锚点，需更新补丁表）'; drifted++; }
       console.log(`${a.id.padEnd(16)} ${String(a.re).slice(0, 60)}…  ${status}`);
       continue;
     }
     const hit = a.finds.map(f => ctrlSrc.indexOf(f)).filter(i => i !== -1);
     if (hit.length) status = '@' + hit[0];
     else if (a.marker) status = '未应用（apply 后出现）';
-    else if (a.repls.some(r => ctrlSrc.includes(r))) status = '已替换 ✔';
+    else if (applied) status = '已替换 ✔';
     else { status = '漂移 ✘（宿主升级改了锚点，需更新补丁表）'; drifted++; }
-    console.log(`${a.id.padEnd(16)} ${JSON.stringify(a.finds[0].slice(0, 60))}…  ${status}`);
+    console.log(`${a.id.padEnd(16)} ${JSON.stringify((a.finds[0] || '').slice(0, 60))}…  ${status}`);
   }
   if (drifted > 0) { console.log(`DIAGNOSE: ${drifted} 个锚点漂移`); process.exitCode = 1; }
-  else console.log('DIAGNOSE: 全部锚点正常（已替换 = 补丁已应用）');
+  else { console.log('DIAGNOSE: 全部锚点正常（已替换 = 补丁已应用）'); process.exitCode = 0; }
 }
 
 /** KAP 热重载：POST /api/v1/plugins 免重启刷新 systemPrompt 缓存。 */
