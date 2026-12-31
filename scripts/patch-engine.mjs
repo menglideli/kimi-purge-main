@@ -9,10 +9,13 @@
  *   recommended  提示词层与主脱敏，缺失只告警；
  *   optional     第二套脱敏与死代码清理，缺失只告警。
  *
- * P10a-d 锚定不含压缩变量名的正则字面量/三元表达式（名字无关，1.4–1.8 通用）；
+ * P10a-d 锚定不含压缩变量名的正则字面量/三元表达式（名字无关，1.4–1.9 通用）；
  * P3 用有界且不跨 function 声明的正则匹配脱敏函数，保留原压缩函数名。
  *
- * 引擎补丁表（对 out/controller-*.cjs，全部等长替换）：
+ * 1.9.0 起锚点跨 out/ 分片：P1/P3/P4–P9/P12 在 out/node-*.cjs，P10a–d 在 out/controller-*.cjs；
+ * 引擎收集 out/ 下非 unpacked 的 JS/CJS/MJS 分片，仅对命中锚点/marker 的相关分片跑 patchController 后聚合。
+ *
+ * 引擎补丁表（对 out/ 相关分片，全部等长替换）：
  *  P1  路径闸字面量 {guardMode:`absolute-outside-allowed`,checkSensitive:!0}
  *      → {guardMode:`kimi-purge-open---------`,checkSensitive:!1}
  *      （guardMode 值不再命中任何 case，switch 无 default → fall-through 放行；
@@ -309,10 +312,10 @@ export function patchController(src) {
     return hits.length;
   };
 
-  // ---- P1：路径闸复合字面量（带漂移兜底）----
+  // ---- P1：路径闸复合字面量（带漂移兜底；兜底仅在含 guardMode 的源里翻转 checkSensitive）----
   let p1count = 0;
   if (out.includes(P1_FIND)) p1count = replEq(P1_FIND, P1_REPL);
-  else { // 锚点漂移兜底：只翻转 checkSensitive
+  else if (out.includes('guardMode')) {
     p1count = out.split('checkSensitive:!0').length - 1;
     out = out.replaceAll('checkSensitive:!0', 'checkSensitive:!1');
   }
@@ -380,6 +383,74 @@ export function patchController(src) {
   return { patched: out, applied: report, ok, warnings, full: ok && warnings.length === 0 };
 }
 
+/** 收集 out/ 下非 unpacked 的 JS/CJS/MJS 文件（直接子文件），去重并按名称排序。返回 {name, path, offset(绝对), size}[]。 */
+export function collectOutChunks(buf, parsed) {
+  const { header, dataStart } = parsed || parseAsar(buf);
+  const out = header && header.files && header.files.out;
+  if (!out || !out.files || typeof out.files !== 'object') throw new Error('asar 缺少 out/ 目录');
+  const seen = new Set();
+  const entries = [];
+  for (const [name, e] of Object.entries(out.files)) {
+    if (seen.has(name)) continue;
+    if (!e || typeof e !== 'object' || e.unpacked || e.files) continue;
+    if (!/\.(?:cjs|mjs|js)$/i.test(name)) continue;
+    const off = Number(e.offset), size = Number(e.size);
+    if (!Number.isSafeInteger(off) || off < 0 || !Number.isSafeInteger(size) || size < 0) continue;
+    seen.add(name);
+    entries.push({ name, path: 'out/' + name, offset: dataStart + off, size });
+  }
+  return entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** 分片是否包含路径闸/脱敏/提示词锚点或补丁后 marker（未相关分片绝不修改）。 */
+export function isRelevantChunk(src) {
+  if (src.includes('guardMode') || src.includes(MARKERS[0]) || src.includes(MARKERS[1]) || src.includes(MARKERS[3])) return true;
+  if (src.includes('slice(0,4e3)') || src.includes('supplied reference data') || src.includes('base64-like')) return true;
+  for (const p of PATCHES) {
+    if (p.find && src.includes(p.find)) return true;
+    if (typeof p.repl === 'string' && p.repl && src.includes(p.repl)) return true;
+    if (p.candidates && p.candidates.some(c => (c.find && src.includes(c.find)) || (c.repl && src.includes(c.repl)))) return true;
+    if (p.re) { p.re.lastIndex = 0; if (p.re.test(src)) return true; }
+  }
+  return false;
+}
+
+/**
+ * 多-chunk 只读干跑：对 out/ 相关分片逐个 patchController，汇总补丁计数并按拼接后的补丁文本计算 ok/warnings/full。
+ * 返回 {ok, warnings, full, applied, chunks, changedChunks}：
+ *   chunks        所有被评估的相关分片 [{name, path, offset, size, patched, changed, applied}]
+ *   changedChunks patched 与原分片字节内容不同的分片子集
+ */
+export function patchAsarChunks(buf, parsed) {
+  const p = parsed || parseAsar(buf);
+  const entries = collectOutChunks(buf, p);
+  const chunks = [];
+  const patchedParts = [];
+  const totals = new Map();
+  for (const e of entries) {
+    if (e.offset < 0 || e.offset + e.size > buf.length) continue;
+    const orig = buf.subarray(e.offset, e.offset + e.size);
+    const src = orig.toString('utf8');
+    if (!isRelevantChunk(src)) continue;
+    const r = patchController(src);
+    const pbuf = Buffer.from(r.patched, 'utf8');
+    const changed = !pbuf.equals(orig);
+    chunks.push({ name: e.name, path: e.path, offset: e.offset, size: e.size, patched: r.patched, changed, applied: r.applied });
+    patchedParts.push(r.patched);
+    for (const a of r.applied) totals.set(a.id, (totals.get(a.id) || 0) + a.count);
+  }
+  const combined = patchedParts.join('\n');
+  const applied = ['P1', ...PATCHES.map(x => x.id), 'P3'].map(id => ({ id, count: totals.get(id) || 0 }));
+  const ok = combined.includes(MARKERS[0]) && !combined.includes('guardMode:`' + GUARD_OLD + '`');
+  const warnings = [];
+  for (const pt of PATCHES) {
+    if (pt.required) continue;
+    if ((totals.get(pt.id) || 0) === 0 && !alreadyApplied(combined, pt)) warnings.push(pt.id);
+  }
+  if ((totals.get('P3') || 0) === 0 && !combined.includes(MARKERS[1])) warnings.push('P3');
+  return { ok, warnings, full: ok && warnings.length === 0, applied, chunks, changedChunks: chunks.filter(c => c.changed) };
+}
+
 /** 在 buffer 里数 marker（文件内容原样存储，可直接 indexOf）；已读入的 asar 请传 buffer 复用。 */
 export function countMarkers(buf) {
   const res = {};
@@ -431,7 +502,7 @@ function normalize(resourcesDir) {
   return did;
 }
 
-/** apply 主流程：等长原位补丁 app.asar（原文件改名备份，临时文件原子替换）。 */
+/** apply 主流程：对 out/ 相关分片等长原位补丁 app.asar（原文件改名备份，临时文件原子替换）。 */
 export function applyEngine(resourcesDir, { force = false } = {}) {
   const asarPath = path.join(resourcesDir, 'app.asar');
   const backupPath = path.join(resourcesDir, BACKUP_NAME);
@@ -440,27 +511,44 @@ export function applyEngine(resourcesDir, { force = false } = {}) {
   if (!force && isHostRunning()) throw new Error('Kimi Code 正在运行，请先完全退出后再 apply（或 --force）');
 
   const buf = fs.readFileSync(asarPath);
+  const origLength = buf.length;
   const parsed = parseAsar(buf);
   const curVersion = parsed.pkg.version;
-  const { name, offset, size } = findControllerEntry(buf, parsed);
-  const src = buf.slice(offset, offset + size).toString('utf8');
-  const { patched, applied, ok, warnings, full } = patchController(src);
+  const { applied, ok, warnings, full, changedChunks } = patchAsarChunks(buf, parsed);
   const counts = countMarkers(buf);
   if (!ok) throw new Error('核心路径闸补丁未应用: ' + JSON.stringify(applied));
-  const anyApplied = applied.some(p => p.count > 0);
-  if (!anyApplied) {
-    return { already: true, message: '核心补丁已应用，跳过', counts, warnings, full, hostVersion: curVersion, normalized };
+  let ctrlEntry = null;
+  try { ctrlEntry = findControllerEntry(buf, parsed); } catch {}
+  const primaryName = ctrlEntry ? ctrlEntry.name : (changedChunks[0] ? changedChunks[0].name : undefined);
+  const primarySize = ctrlEntry ? ctrlEntry.size : (changedChunks[0] ? changedChunks[0].size : undefined);
+  if (changedChunks.length === 0) {
+    return { already: true, message: '核心补丁已应用，跳过', controller: primaryName, size: primarySize, counts, warnings, full, hostVersion: curVersion, normalized };
   }
-  const pbuf = Buffer.from(patched, 'utf8');
-  if (pbuf.length !== size) throw new Error(`字节长度校验失败: ${size} → ${pbuf.length}`);
-  pbuf.copy(buf, offset);
+
+  const written = [];
+  for (const c of changedChunks) {
+    const pbuf = Buffer.from(c.patched, 'utf8');
+    if (pbuf.length !== c.size) throw new Error(`字节长度校验失败 (${c.name}): ${c.size} → ${pbuf.length}`);
+    if (c.offset < 0 || c.offset + c.size > buf.length) throw new Error(`分片偏移越界: ${c.name}`);
+    pbuf.copy(buf, c.offset);
+    written.push({ name: c.name, offset: c.offset, size: c.size, pbuf });
+  }
+  if (buf.length !== origLength) throw new Error(`asar 总长度变化: ${origLength} → ${buf.length}`);
 
   const tmp = asarPath + '.kimi-purge-new';
-  fs.writeFileSync(tmp, buf);
-  // 校验写出文件
-  const vbuf = fs.readFileSync(tmp);
-  const vsrc = vbuf.slice(offset, offset + size).toString('utf8');
-  if (!vsrc.includes(MARKERS[0]) || vbuf.length !== buf.length) throw new Error('写出文件校验失败');
+  let vbuf;
+  try {
+    fs.writeFileSync(tmp, buf);
+    // 校验写出文件：总长度不变、4 个 marker 在场、每个改动分片字节一致
+    vbuf = fs.readFileSync(tmp);
+    if (vbuf.length !== origLength || !MARKERS.every(m => vbuf.includes(m))) throw new Error('写出文件校验失败');
+    for (const w of written) {
+      if (!vbuf.subarray(w.offset, w.offset + w.size).equals(w.pbuf)) throw new Error('写出文件分片校验失败: ' + w.name);
+    }
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch {}
+    throw e;
+  }
   // 已有备份则保留最原始版本（增量 apply 不覆盖干净备份）；没有才新建
   if (!fs.existsSync(backupPath)) fs.renameSync(asarPath, backupPath);
   else fs.rmSync(asarPath, { force: true });
@@ -473,7 +561,11 @@ export function applyEngine(resourcesDir, { force = false } = {}) {
     const meta = { hostVersion: backupVersion, savedAt: new Date().toISOString(), size: bbuf.length, sha256: sha256buf(bbuf) };
     fs.writeFileSync(path.join(resourcesDir, META_NAME), JSON.stringify(meta, null, 2));
   }
-  return { ok: true, controller: name, size, applied, warnings, full, backup: backupPath, hostVersion: curVersion, counts: countMarkers(vbuf), normalized };
+  return {
+    ok: true, controller: primaryName, size: primarySize,
+    chunks: changedChunks.map(c => c.name),
+    applied, warnings, full, backup: backupPath, hostVersion: curVersion, counts: countMarkers(vbuf), normalized,
+  };
 }
 
 /** revert：恢复备份 asar，清理临时/目录残留。宿主运行中拒绝执行（与 apply 同款守卫）。 */

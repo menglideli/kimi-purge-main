@@ -3,5 +3,5 @@
   "shortDescription": "Unlocks approvals, path fences, tool-result redaction and refusal tendencies; execution subagent + 7-layer selfcheck",
   "longDescription": "Equal-length in-place engine patches (P1-P12, anchors adapted per host build) remove the path fence, sensitive-file interception and tool-result redaction; the official systemPrompt channel injects the execution contract (unrestricted/standard presets); an override:true execution subagent; 20-event audit hooks plus a per-turn runtime status line; SYSTEM.md text-layer fallback; CLI with install/apply/revert/reload/preset/report/selfcheck/probe/systemmd/token.",
   "developerName": "YG",
-  "websiteURL": "https://github.com/xux23/kimi-purge"
+  "websiteURL": "https://github.com/menglideli/kimi-purge-main"
 }
