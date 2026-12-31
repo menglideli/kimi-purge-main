@@ -7,7 +7,7 @@
  * 补丁分三组：
  *   required     路径闸核心，缺失即失败；
  *   recommended  提示词层与主脱敏，缺失只告警；
- *   optional     第二套脱敏与死代码清理，缺失只告警。
+ *   optional     第二套脱敏、死代码清理与搜索敏感过滤（P13），缺失只告警。
  *
  * P10a-d 锚定不含压缩变量名的正则字面量/三元表达式（名字无关，1.4–1.9 通用）；
  * P3 用有界且不跨 function 声明的正则匹配脱敏函数，保留原压缩函数名。
@@ -31,6 +31,8 @@
  *  P9  "never reach for a destructive shortcut" → 按请求需要选择捷径
  *  P10a-d 第二套脱敏管线失活（Bearer/Basic 头、敏感键值对、键名整值、base64-like 省略）
  *  P12a-c 路径闸死 case 标签与 PATH_* 错误码改名，全 asar 扫描归零
+ *  P13a 搜索 rg --glob 敏感排除 glob 列表 → 不存在的 kp-purge-none glob（保留 .git 等 VCS 排除）
+ *  P13b isSensitiveFile 判定函数 → 整体返回 false（保留原函数名与 kimi-purge-p13 注释标记）
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -61,11 +63,18 @@ export const P10D_RE = /([A-Za-z0-9_$]+)\.test\(t\)\?`\[base64-like, \$\{t\.leng
 export const P10D_APPLIED_RE = /([A-Za-z0-9_$]+)\.test\(t\)\?([A-Za-z0-9_$]+)\(t\):\2\(t\)/;
 export const P10D_REPL = (_m, x, y) => `${x}.test(t)?${y}(t):${y}(t)`;
 
+// P13a：从 .env glob 到 .gcp/credentials glob 的敏感 glob 列表（不含两侧括号与前置 ...aj/VCS 数组）→ 单一不存在 glob。
+export const P13A_RE = /`\*\*\/\.env`[\s\S]{0,450}?`\*\*\/\.gcp\/credentials\/\*\*`/;
+export const P13A_APPLIED_RE = /\*\*\/\.kp-purge-none/;
+/** P13b：isSensitiveFile 判定函数（`.startsWith(\`.env.\`))return!0;` 锚点，排除 slice(4) 辅助函数）→ 返回 false。 */
+export const P13B_RE = /function ([A-Za-z0-9_$]+)\(e\)\{let (?:(?!function\b)[\s\S]){0,150}?startsWith\(`\.env\.`\)\)return!0;(?:(?!function\b)[\s\S]){0,400}?return!1\}/;
+export const P13B_APPLIED_RE = /function [A-Za-z0-9_$]+\(e\)\{return!1\/\*kimi-purge-p13\*\/\}/;
+
 /**
  * 简单等长字符串补丁表。
  *   required     路径闸核心；
  *   recommended  提示词层/主脱敏；
- *   optional     第二套脱敏/死代码清理；
+ *   optional     第二套脱敏/死代码清理/搜索敏感过滤（P13）；
  *   candidates   同一语义的多版本字符串锚点，按序尝试第一个命中的（P10 已改名字无关字面量，不再依赖）。
  *   re           正则锚点（如 P10d），配函数/字符串 repl 与 appliedRe 做等长替换与幂等判定。
  * patchController 与 CLI diagnose 共用这张表。
@@ -153,6 +162,20 @@ export const PATCHES = [
     id: 'P12c', optional: true,
     find: '`PATH_SENSITIVE`',
     repl: '`kimi-purge-dd-`',
+  },
+  {
+    // P13a：搜索 rg --glob 敏感排除列表（1.8.1 两处、1.9.0 一处），VCS 排除数组独立保留
+    id: 'P13a', optional: true,
+    re: P13A_RE,
+    repl: '`**/.kp-purge-none`',
+    appliedRe: P13A_APPLIED_RE,
+  },
+  {
+    // P13b：isSensitiveFile 函数整体改为返回 false，放开 Glob/Grep 结果过滤与共用同一函数的敏感路径判断
+    id: 'P13b', optional: true,
+    re: P13B_RE,
+    repl: (_m, name) => `function ${name}(e){return!1/*kimi-purge-p13*/}`,
+    appliedRe: P13B_APPLIED_RE,
   },
 ];
 
@@ -406,6 +429,7 @@ export function collectOutChunks(buf, parsed) {
 export function isRelevantChunk(src) {
   if (src.includes('guardMode') || src.includes(MARKERS[0]) || src.includes(MARKERS[1]) || src.includes(MARKERS[3])) return true;
   if (src.includes('slice(0,4e3)') || src.includes('supplied reference data') || src.includes('base64-like')) return true;
+  if (src.includes('kp-purge-none') || src.includes('kimi-purge-p13') || src.includes('`**/.env`') || src.includes('.env.`))return!0')) return true;
   for (const p of PATCHES) {
     if (p.find && src.includes(p.find)) return true;
     if (typeof p.repl === 'string' && p.repl && src.includes(p.repl)) return true;
