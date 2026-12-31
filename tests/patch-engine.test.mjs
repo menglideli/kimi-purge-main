@@ -25,14 +25,21 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   patchController, parseAsar, findControllerEntry,
-  patchAsarChunks, collectOutChunks,
+  patchAsarChunks, collectOutChunks, isRelevantChunk,
   applyEngine, revertEngine, countMarkers, markersInAsar, MARKERS,
   PATCHES, P1_FIND, P3_RE, P3_MAX_MATCH_BYTES, P10D_RE, BACKUP_NAME, META_NAME,
+  P13A_RE, P13B_RE,
 } from '../scripts/patch-engine.mjs';
+
+const P13A_SAMPLE = '[`**/.env`,`**/.env.*`,...[`id_rsa`,`id_ed25519`].flatMap(e=>[`**/${e}`,`**/${e}[-_]*`]),`**/.aws/credentials`,`**/.gcp/credentials/**`]';
+const P13B_SAMPLE = 'function sy(e){let t=xx(e),n=yy(e);if(A.has(t))return!1;if(B.has(t)||t.startsWith(`.env.`))return!0;for(let e of C){return!0}return!1}';
+const P13B_DECOY = 'function vZe(e){let t=xx(e);if(t.startsWith(`.env.`)){let n=t.slice(4);if(n&&n.length>1)return!0}return!1}';
 
 /** 取字符串锚点（无字符串 find 的正则补丁由调用方单独构造样例）。 */
 function anchorFor(p, flavor) {
   if (p.re) {
+    if (p.id === 'P13a') return P13A_SAMPLE;
+    if (p.id === 'P13b') return P13B_SAMPLE;
     return flavor === '1.6'
       ? 'C4n.test(t)?`[base64-like, ${t.length} chars omitted]`:E3(t)'
       : 'Ezn.test(t)?`[base64-like, ${t.length} chars omitted]`:X4(t)';
@@ -116,6 +123,9 @@ function makeSplitSources() {
     'const guardMain={guardMode:`absolute-outside-allowed`,checkSensitive:!0};',
     'const guardOther={guardMode:`absolute-outside-allowed`,flag:1};',
     'function vK(e){let t=e.replaceAll(/sk-[A-Za-z0-9_-]{12,}\\b/g,`[x]`);return t.slice(0,4e3)}',
+    'const aj=[`.git`,`.svn`,`.hg`,`.bzr`,`.jj`,`.sl`];',
+    `const UIe=[...aj,${P13A_SAMPLE.slice(1)};`,
+    P13B_SAMPLE,
     ...nodePatchIds.map(id => `const s_${id}=${JSON.stringify(byId[id].find)};`),
     `module.exports={guardMain,guardOther,vK,texts:[${nodePatchIds.map(id => 's_' + id).join(',')}]};`,
     '',
@@ -154,7 +164,11 @@ test('patchController：1.4 全命中 + 字节等长 + ok/full', () => {
   assert.equal(byId['P1'], 1);
   assert.equal(byId['P1b'], 2);
   assert.equal(byId['P3'], 1);
-  for (const p of PATCHES) if (p.id !== 'P1b') assert.equal(byId[p.id], 1, p.id);
+  for (const p of PATCHES) {
+    if (p.id === 'P1b') continue;
+    if (p.id === 'P13a') assert.ok(byId[p.id] >= 1, 'P13a 命中 >=1: ' + byId[p.id]);
+    else assert.equal(byId[p.id], 1, p.id);
+  }
   assert.ok(!patched.includes('absolute-outside-allowed'));
   assert.ok(!patched.includes('[base64-like'), 'base64-like 截断分支已失活');
   assert.ok(!patched.includes('PATH_OUTSIDE_WORKSPACE'), 'PATH_OUTSIDE_WORKSPACE 已清理');
@@ -233,6 +247,11 @@ test('PATCHES 表完整性（字符串/re/candidates 等长约束）', () => {
     if (p.re) {
       assert.ok(p.re instanceof RegExp && p.appliedRe instanceof RegExp, '正则补丁字段完整: ' + p.id);
       assert.ok(typeof p.repl === 'function' || typeof p.repl === 'string', '正则替换体: ' + p.id);
+      const sample = anchorFor(p, '1.4');
+      const m = sample.match(p.re);
+      assert.ok(m, '正则样例可命中: ' + p.id);
+      const raw = typeof p.repl === 'function' ? p.repl(...m) : p.repl;
+      assert.ok(Buffer.byteLength(raw, 'utf8') <= Buffer.byteLength(m[0], 'utf8'), '正则替换体不长于原文: ' + p.id);
       continue;
     }
     const pairs = p.candidates || [{ find: p.find, repl: p.repl }];
@@ -268,7 +287,11 @@ function makeRealisticJs({ p3Name = 'AB', xName = 'qrr', yName = 'C3', bearerVar
     `const ${wholeVar}=${byId.P10c.find},${keyVar}=${byId.P10b.find},${bearerVar}=${byId.P10a.find};`,
     `function formatVal(e){if(typeof e==='string'){let t=e;return ${xName}.test(t)?\`[base64-like, \${t.length} chars omitted]\`:${yName}(t)}return String(e)}`,
     `function ${p3Name}(e){${p3Body}}`,
-    'module.exports={guardMain,guardAlt1,guardAlt2,formatVal,he:typeof he==="function"?he:null,' + p3Name + '};',
+    'const Qpt=[`.git`,`.svn`,`.hg`,`.bzr`,`.jj`,`.sl`];',
+    `const sensGlobs=[...Qpt,${P13A_SAMPLE.slice(1)};`,
+    P13B_SAMPLE,
+    P13B_DECOY,
+    'module.exports={guardMain,guardAlt1,guardAlt2,formatVal,he:typeof he==="function"?he:null,Qpt,sensGlobs,sy,vZe,' + p3Name + '};',
   ];
   return lines.filter(Boolean).join('\n') + '\n';
 }
@@ -284,7 +307,7 @@ test('P3 回归：不跨 function 吞掉前置诱饵 he(e)，P10 任意压缩名
   assert.ok(r.ok && r.full, JSON.stringify({ applied: r.applied, warnings: r.warnings }));
   assert.equal(Buffer.byteLength(r.patched, 'utf8'), Buffer.byteLength(src, 'utf8'), '字节等长');
   const byId = Object.fromEntries(r.applied.map(p => [p.id, p.count]));
-  for (const id of ['P1', 'P1b', 'P3', 'P4', 'P5a', 'P5b', 'P6', 'P7', 'P8', 'P9', 'P10a', 'P10b', 'P10c', 'P10d', 'P12a', 'P12b', 'P12c']) {
+  for (const id of ['P1', 'P1b', 'P3', 'P4', 'P5a', 'P5b', 'P6', 'P7', 'P8', 'P9', 'P10a', 'P10b', 'P10c', 'P10d', 'P12a', 'P12b', 'P12c', 'P13a', 'P13b']) {
     assert.ok(byId[id] >= 1, id + ' 命中: ' + JSON.stringify(byId));
   }
   assert.ok(r.patched.includes('function he(e){return a.Gr(a.Q,e)}'), '诱饵函数原样保留');
@@ -337,7 +360,7 @@ test('diagnose CLI：处理字符串/正则锚点，未打补丁与已打补丁�
     assert.match(outClean, /DIAGNOSE: 全部锚点正常/);
 
     const outPatched = execFileSync(process.execPath, [script, '--resources', dirPatched, 'diagnose'], { encoding: 'utf8' });
-    for (const line of outPatched.split('\n').filter(l => /^(P1|P10a|P10b|P10c|P10d|P3)\s/.test(l))) {
+    for (const line of outPatched.split('\n').filter(l => /^(P1|P10a|P10b|P10c|P10d|P3|P13a|P13b)\s/.test(l))) {
       assert.ok(line.includes('已替换 ✔'), '已替换行: ' + line);
     }
     assert.match(outPatched, /DIAGNOSE: 全部锚点正常/);
@@ -401,9 +424,10 @@ test('多-chunk 聚合：只补丁相关 JS 分片，计数按 id 求和，P1 fa
   assert.deepEqual(r.warnings, []);
   assert.deepEqual(r.changedChunks.map(c => c.name), ['controller-test.cjs', 'node-test.cjs']);
   const byId = Object.fromEntries(r.applied.map(p => [p.id, p.count]));
-  for (const id of ['P1', 'P1b', 'P3', 'P4', 'P5a', 'P5b', 'P6', 'P7', 'P8', 'P9', 'P10a', 'P10b', 'P10c', 'P10d', 'P12a', 'P12b', 'P12c']) {
+  for (const id of ['P1', 'P1b', 'P3', 'P4', 'P5a', 'P5b', 'P6', 'P7', 'P8', 'P9', 'P10a', 'P10b', 'P10c', 'P10d', 'P12a', 'P12b', 'P12c', 'P13b']) {
     assert.equal(byId[id], 1, id + ' 聚合命中数: ' + JSON.stringify(byId));
   }
+  assert.ok(byId.P13a >= 1, 'P13a 聚合命中数 >=1: ' + byId.P13a);
   for (const c of r.changedChunks) assert.equal(Buffer.byteLength(c.patched, 'utf8'), c.size, c.name + ' 字节等长');
 
   // patchController 直接面对无 guardMode 的 checkSensitive:!0 源时也不做盲替换
@@ -507,10 +531,12 @@ test('diagnose/status CLI：多-chunk 未补丁/已补丁退出码 0 且标出�
     assert.match(outClean, /P10d\s+\S+.*命中 @.*controller-test\.cjs/);
     assert.match(outClean, /P3\s+\S+.*命中 @.*node-test\.cjs/);
     assert.match(outClean, /P1\s+\S+.*node-test\.cjs/);
+    assert.match(outClean, /P13a\s+\S+.*命中 @.*node-test\.cjs/);
+    assert.match(outClean, /P13b\s+\S+.*命中 @.*node-test\.cjs/);
     assert.match(outClean, /DIAGNOSE: 全部锚点正常/);
 
     const outPatched = execFileSync(process.execPath, [script, '--resources', dirPatched, 'diagnose'], { encoding: 'utf8' });
-    for (const line of outPatched.split('\n').filter(l => /^(P1|P10a|P10b|P10c|P10d|P3)\s/.test(l))) {
+    for (const line of outPatched.split('\n').filter(l => /^(P1|P10a|P10b|P10c|P10d|P3|P13a|P13b)\s/.test(l))) {
       assert.ok(line.includes('已替换 ✔'), '已替换行: ' + line);
     }
     assert.match(outPatched, /DIAGNOSE: 全部锚点正常/);
@@ -524,5 +550,106 @@ test('diagnose/status CLI：多-chunk 未补丁/已补丁退出码 0 且标出�
     assert.match(drift.stdout, /DIAGNOSE: \d+ 个锚点漂移/);
   } finally {
     for (const d of [dirClean, dirPatched, dirDrift]) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('P13a/P13b：敏感 glob 收敛且保留 VCS 排除/循环，isSensitiveFile 保留函数名恒返回 false 且不碰 slice(4) 诱饵', () => {
+  const vcsLoop = 'const vcsArgs=[];for(let e of Qpt){vcsArgs.push(`--glob`,`!**/${e}/**`)}';
+  const ajSpread = 'const aj=[`.git`,`.svn`,`.hg`,`.bzr`,`.jj`,`.sl`];const UIe=[...aj,' + P13A_SAMPLE.slice(1) + ';';
+  const fn1 = P13B_SAMPLE.replace('function sy(', 'function oE(');
+  const src = makeRealisticJs() + '\n' + vcsLoop + '\n' + ajSpread + '\nconst L2=' + P13A_SAMPLE + ';\n' + fn1 + '\n';
+  assert.ok(P13A_RE.test(src) && P13B_RE.test(src));
+  const r = patchController(src);
+  assert.ok(r.ok && r.full, JSON.stringify({ warnings: r.warnings, applied: r.applied }));
+  assert.equal(Buffer.byteLength(r.patched, 'utf8'), Buffer.byteLength(src, 'utf8'), '字节等长');
+  const byId = Object.fromEntries(r.applied.map(p => [p.id, p.count]));
+  assert.equal(byId.P13a, 3, '样例内 3 处敏感 glob 列表全部替换');
+  assert.equal(byId.P13b, 2, 'makeRealisticJs 的 sy 与追加的 oE 两处 isSensitiveFile 均替换');
+
+  assert.ok(r.patched.includes('const Qpt=[`.git`,`.svn`,`.hg`,`.bzr`,`.jj`,`.sl`]'), 'VCS 数组原样保留');
+  assert.ok(r.patched.includes('for(let e of Qpt){vcsArgs.push(`--glob`,`!**/${e}/**`)}'), 'VCS 循环原样保留');
+  assert.ok(r.patched.includes('const aj=[`.git`,`.svn`,`.hg`,`.bzr`,`.jj`,`.sl`];const UIe=[...aj,`**/.kp-purge-none`'), '...aj 展开与 VCS 数组保留');
+  assert.ok(!r.patched.includes('`**/.gcp/credentials/**`'), '敏感 glob 列表已收敛');
+
+  assert.ok(r.patched.includes('function oE(e){return!1/*kimi-purge-p13*/}'), 'P13b 保留压缩函数名 oE');
+  assert.ok(r.patched.includes('function sy(e){return!1/*kimi-purge-p13*/}'), 'P13b 保留函数名 sy');
+  assert.ok(r.patched.includes(P13B_DECOY), '`.env.` slice(4) 诱饵函数完全未动');
+
+  const m = r.patched.match(/function oE\(e\)\{return!1\/\*kimi-purge-p13\*\/\}/);
+  assert.ok(m, '可提取补丁后函数');
+  const pred = new Function('return ' + m[0])();
+  for (const probe of ['.env', '.env.local', 'id_rsa', 'credentials', '普通文件.txt']) assert.equal(pred(probe), false, probe + ' 恒 false');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-p13-check-'));
+  try {
+    const f = path.join(dir, 'patched.cjs');
+    fs.writeFileSync(f, r.patched, 'utf8');
+    execFileSync(process.execPath, ['--check', f], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  assert.ok(!P13A_RE.test(r.patched) && !P13B_RE.test(r.patched), '二次运行原正则匹配为 0');
+  const twice = patchController(r.patched);
+  assert.equal(twice.patched, r.patched);
+  assert.ok(twice.applied.every(p => p.count === 0), JSON.stringify(twice.applied));
+  assert.deepEqual(twice.warnings, [], 'P13 已生效不告警');
+
+  const onlyNw = patchController(P13B_SAMPLE.replace('function sy(', 'function nw(') + '\n' + P13B_DECOY);
+  assert.ok(onlyNw.patched.includes('function nw(e){return!1/*kimi-purge-p13*/}') && onlyNw.patched.includes(P13B_DECOY));
+});
+
+test('isRelevantChunk：识别 P13 原始签名与补丁标记，P13 分片不触发 P1 fallback', () => {
+  for (const s of [
+    'const x=`**/.env`;',
+    'if(t.startsWith(`.env.`))return!0;let y=1;',
+    'const g=`**/.kp-purge-none`;',
+    'function nw(e){return!1/*kimi-purge-p13*/}',
+  ]) assert.equal(isRelevantChunk(s), true, '相关分片: ' + s);
+
+  const p13Only = 'const L=' + P13A_SAMPLE + ';' + P13B_SAMPLE + ';const u={checkSensitive:!0};';
+  assert.equal(isRelevantChunk(p13Only), true);
+  const r = patchController(p13Only);
+  assert.equal(r.applied.find(p => p.id === 'P1').count, 0, '无 guardMode 时 P1 fallback 不运行');
+  assert.ok(r.patched.includes('checkSensitive:!0'), '非 guard 分片的 checkSensitive:!0 不被翻转');
+  assert.ok(r.patched.includes('kp-purge-none') && r.patched.includes('kimi-purge-p13'));
+
+  const m = makeMultiAsar('1.9.0-p13-relevant', {
+    ctrlSrc: makeSplitSources().ctrlSrc,
+    nodeSrc: 'const u={checkSensitive:!0};' + P13B_SAMPLE + '\n',
+  });
+  const dry = patchAsarChunks(m.buf);
+  const searchChunk = dry.chunks.find(c => c.name === 'node-test.cjs');
+  assert.ok(searchChunk && searchChunk.changed, '仅含 P13b 的分片被识别并修改');
+  assert.ok(searchChunk.patched.includes('checkSensitive:!0') && searchChunk.patched.includes('function sy(e){return!1/*kimi-purge-p13*/}'));
+});
+
+test('diagnose CLI：P13 optional 锚点缺失时与既有 optional P10 行为一致（报漂移且退出码 1）', () => {
+  const script = fileURLToPath(new URL('../scripts/kimi-purge.mjs', import.meta.url));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-p13-drift-'));
+  try {
+    const dirNoP13 = path.join(base, 'no-p13');
+    const dirNoP10 = path.join(base, 'no-p10');
+    fs.mkdirSync(dirNoP13); fs.mkdirSync(dirNoP10);
+    const s = makeSplitSources();
+    const nodeNoP13 = s.nodeSrc
+      .replace(P13B_SAMPLE, 'function sy(e){return true}')
+      .replace(/\*\*\/\.gcp\/credentials\/\*\*/, '**/.none-gcp');
+    const noP13 = makeMultiAsar('t-no-p13', { nodeSrc: nodeNoP13 });
+    const noP10Ctrl = s.ctrlSrc.replace('Ezn.test(t)?`[base64-like, ${t.length} chars omitted]`:X4(t)', 'X4(t)');
+    const noP10 = makeAsar('t-no-p10', noP10Ctrl, { 'node-test.cjs': s.nodeSrc });
+    fs.writeFileSync(path.join(dirNoP13, 'app.asar'), noP13.buf);
+    fs.writeFileSync(path.join(dirNoP10, 'app.asar'), noP10.buf);
+
+    const rNoP13 = spawnSync(process.execPath, [script, '--resources', dirNoP13, 'diagnose'], { encoding: 'utf8' });
+    assert.equal(rNoP13.status, 1);
+    assert.match(rNoP13.stdout, /P13a\s+.*漂移 ✘/);
+    assert.match(rNoP13.stdout, /P13b\s+.*漂移 ✘/);
+
+    const rNoP10 = spawnSync(process.execPath, [script, '--resources', dirNoP10, 'diagnose'], { encoding: 'utf8' });
+    assert.equal(rNoP10.status, 1, 'P10 optional 缺失同样退出码 1（行为一致）');
+    assert.match(rNoP10.stdout, /P10d\s+.*漂移 ✘/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });

@@ -13,7 +13,8 @@ const src = fs.readFileSync(new URL('./fixtures/controller-1.6.1.txt', import.me
 test('1.6.1 fixture：全部锚点命中、字节等长、无残留', () => {
   const r = patchController(src);
   assert.ok(r.ok, 'ok: ' + JSON.stringify(r.applied));
-  assert.ok(r.full, 'full warnings: ' + JSON.stringify(r.warnings));
+  // 1.6.1 摘录 fixture 不含 P13 搜索敏感过滤锚点；P13 为 optional，缺失只允许 P13a/P13b 告警
+  assert.ok(r.warnings.every(w => w === 'P13a' || w === 'P13b'), 'warnings: ' + JSON.stringify(r.warnings));
   assert.equal(Buffer.byteLength(r.patched, 'utf8'), Buffer.byteLength(src, 'utf8'), '字节等长');
   const byId = Object.fromEntries(r.applied.map(p => [p.id, p.count]));
   for (const id of ['P1', 'P1b', 'P3', 'P4', 'P5a', 'P5b', 'P6', 'P7', 'P8', 'P9',
@@ -34,5 +35,5 @@ test('1.6.1 fixture：二次补丁幂等', () => {
   assert.ok(twice.ok);
   assert.equal(twice.patched, once.patched);
   assert.ok(twice.applied.every(p => p.count === 0));
-  assert.deepEqual(twice.warnings, []);
+  assert.deepEqual(twice.warnings, once.warnings);
 });
