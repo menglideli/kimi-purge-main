@@ -7,7 +7,7 @@
  *   全局参数 --resources 指定宿主 resources 目录（优先级同 KIMI_CODE_RESOURCES，适合非默认安装路径）
  *   install    把本插件注册进 ~/.kimi-code/plugins/（managed 副本 + installed.json）
  *   uninstall  移除注册与 managed 副本
- *   apply      引擎补丁：等长原位改写 app.asar 内的 controller（原文件改名备份）
+ *   apply      引擎补丁：等长原位改写 app.asar 内相关 out/ 分片（原文件改名备份）
  *   revert     撤销引擎补丁（恢复备份 asar）
  *   reload     KAP 热重载：免重启刷新插件 systemPrompt 缓存（改 purge-inject.md 后用）
  *   preset     预设切换：list | standard | unrestricted（复制 presets/<name>.md → purge-inject.md 并自动 install+reload）
@@ -16,7 +16,7 @@
  *   selfcheck  逐层证据（注册层/注入层/引擎层/权限层/探针层），broken 时退出码 1
  *   probe [new|xj]  生成或读取探针 nonce（超时自动重新生成）
  *   audit [--limit n]  审计尾部
- *   diagnose   锚点诊断：迭代 PATCHES 表，报告每个补丁锚点的位置/已替换/漂移
+ *   diagnose   锚点诊断：跨 out/ JS 分片迭代 PATCHES 表，报告每个锚点所在分片/已替换/漂移
  *
  * 子命令拼音缩写别名（免切输入法）：
  *   zj=selfcheck  mb=report  zt=status  ys=preset  yy=apply  hg=revert
@@ -31,7 +31,7 @@ import { fileURLToPath } from 'node:url';
 import {
   defaultResources, applyEngine, revertEngine, findControllerEntry,
   countMarkers, MARKERS, BACKUP_NAME, isHostRunning,
-  readBackupMeta, parseAsar, patchController,
+  readBackupMeta, parseAsar, patchAsarChunks, collectOutChunks,
   PATCHES, P1_FIND, P1_REPL, P3_RE,
 } from './patch-engine.mjs';
 
@@ -116,8 +116,7 @@ function engineState(resourcesDir) {
     // 未打补丁时先做一次只读干跑：报告哪些锚点已漂移（宿主升级后 apply 会失败的先行指标）
     if (!patched) {
       try {
-        const { offset, size } = findControllerEntry(buf);
-        const r = patchController(buf.slice(offset, offset + size).toString('utf8'));
+        const r = patchAsarChunks(buf);
         state.drift = r.warnings;
         state.patchOk = r.ok;
       } catch (e) { state.driftError = e.message; }
@@ -144,6 +143,7 @@ function cmdStatus() {
   console.log(`managed 副本    ${MANAGED_DIR} ${fs.existsSync(MANAGED_DIR) ? '(在)' : '(无)'}`);
   const eng = engineState(resourcesDir);
   console.log(`引擎状态        ${eng.state} ${JSON.stringify(eng.counts || eng.error || {})}`);
+  if (eng.patchOk !== undefined) console.log(`补丁干跑        patchOk=${eng.patchOk} drift=${JSON.stringify(eng.drift || [])}`);
   if (eng.drift && eng.drift.length) console.log(`⚠ 锚点漂移      ${eng.drift.join(', ')}（宿主升级后需更新补丁表）`);
   if (eng.versionMismatch) console.log(`⚠ 版本预警      ${eng.versionMismatch}`);
   console.log(`备份            ${path.join(resourcesDir, BACKUP_NAME)} ${fs.existsSync(path.join(resourcesDir, BACKUP_NAME)) ? '(在)' : '(无)'}`);
@@ -224,7 +224,7 @@ function collectLayers() {
   else if (eng.state === 'broken' || eng.state === 'missing') push('engine', 'broken', eng.error, '退出 Kimi Code → revert（如中断）→ apply');
   else push('engine', 'pending',
     `未打补丁 → 退出 Kimi Code 后运行 apply，然后重启${eng.drift && eng.drift.length ? `；锚点漂移: ${eng.drift.join(', ')}` : eng.drift ? '；锚点全部就绪' : ''}`,
-    'apply 等长原位改写 app.asar 内 controller；锚点漂移时先 diagnose');
+    'apply 等长原位改写 app.asar 内相关 out/ 分片；锚点漂移时先 diagnose');
 
   // L4 权限层
   let mode = 'unknown', model = 'unknown';
@@ -495,13 +495,18 @@ function cmdAudit(args) {
 function cmdDiagnose() {
   const resourcesDir = defaultResources();
   const asarPath = path.join(resourcesDir, 'app.asar');
-  let ctrlSrc = null;
+  let chunks = [];
   try {
     const buf = fs.readFileSync(asarPath);
-    const { offset, size, name } = findControllerEntry(buf);
-    ctrlSrc = buf.slice(offset, offset + size).toString('utf8');
-    console.log(`controller 源：${asarPath} :: ${name} @${offset} (${size}B)`);
-  } catch (e) { console.log('无法取得 controller 源: ' + e.message); return; }
+    const parsed = parseAsar(buf);
+    chunks = collectOutChunks(buf, parsed).map(e => ({
+      name: e.name,
+      text: buf.slice(e.offset, e.offset + e.size).toString('utf8'),
+    }));
+    let ctrlName = '';
+    try { ctrlName = findControllerEntry(buf, parsed).name; } catch {}
+    console.log(`out/ JS 分片：${chunks.length} 个（${asarPath}，package.json version=${parsed.pkg.version}${ctrlName ? '，controller=' + ctrlName : ''}）`);
+  } catch (e) { console.log('无法读取 asar 的 out/ 分片: ' + e.message); process.exitCode = 1; return; }
 
   // 锚点表：P1 + PATCHES（字符串 find/repl、candidates 或正则 re）+ P3 正则 + 4 个 marker —— 与 patchController 同源
   const anchors = [
@@ -518,19 +523,30 @@ function cmdDiagnose() {
   ];
   let drifted = 0;
   for (const a of anchors) {
+    const hits = [];
+    const appliedIn = [];
+    for (const c of chunks) {
+      if (a.re) {
+        a.re.lastIndex = 0;
+        const m = c.text.match(a.re);
+        if (m) hits.push(`${c.name}:${m.index}`);
+      } else {
+        const idxs = a.finds.map(f => c.text.indexOf(f)).filter(i => i !== -1);
+        if (idxs.length) hits.push(`${c.name}:${Math.min(...idxs)}`);
+      }
+      if (a.appliedRe) { a.appliedRe.lastIndex = 0; if (a.appliedRe.test(c.text)) appliedIn.push(c.name); }
+      else if (a.repls.some(r => c.text.includes(r))) appliedIn.push(c.name);
+    }
+    const applied = appliedIn.length > 0;
     let status;
-    const applied = a.appliedRe ? a.appliedRe.test(ctrlSrc) : a.repls.some(r => ctrlSrc.includes(r));
     if (a.re) {
-      a.re.lastIndex = 0;
-      const m = ctrlSrc.match(a.re);
-      if (m) status = '命中 @' + m.index;
+      if (hits.length) status = '命中 @' + hits.join(', ');
       else if (applied) status = '已替换 ✔';
       else { status = '漂移 ✘（宿主升级改了锚点，需更新补丁表）'; drifted++; }
       console.log(`${a.id.padEnd(16)} ${String(a.re).slice(0, 60)}…  ${status}`);
       continue;
     }
-    const hit = a.finds.map(f => ctrlSrc.indexOf(f)).filter(i => i !== -1);
-    if (hit.length) status = '@' + hit[0];
+    if (hits.length) status = '@' + hits.join(', ');
     else if (a.marker) status = '未应用（apply 后出现）';
     else if (applied) status = '已替换 ✔';
     else { status = '漂移 ✘（宿主升级改了锚点，需更新补丁表）'; drifted++; }

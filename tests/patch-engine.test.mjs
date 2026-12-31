@@ -11,6 +11,8 @@
  *   8. diagnose CLI 对字符串/正则锚点报告命中/已替换且退出码 0
  *   9. countMarkers(buffer) 与 markersInAsar(path) 一致
  *  10. meta.hostVersion 取备份自身版本（升级预警回归）
+ *  11. 多-chunk（1.9.0 布局）：out/node-* + out/controller-* 分片聚合补丁、诱饵分片不动、P1 fallback 守卫
+ *  12. 多-chunk applyEngine 全流程（node --check / 幂等 already / revert SHA256）与 diagnose/status CLI
  * 运行：node --test tests/   （或 npm test）
  */
 import test from 'node:test';
@@ -19,10 +21,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   patchController, parseAsar, findControllerEntry,
+  patchAsarChunks, collectOutChunks,
   applyEngine, revertEngine, countMarkers, markersInAsar, MARKERS,
   PATCHES, P1_FIND, P3_RE, P3_MAX_MATCH_BYTES, P10D_RE, BACKUP_NAME, META_NAME,
 } from '../scripts/patch-engine.mjs';
@@ -53,27 +56,90 @@ function makeCtrlSrc(flavor = '1.4') {
   return '// synthetic controller (' + flavor + ')\n' + parts.join('\n;\n') + '\n';
 }
 
-/** 合成最小 asar（按实测头布局：@0=4，@4=头块长，@8=jsonSize+4，@12=jsonSize，JSON@16，数据区=8+@4）。 */
-function makeAsar(version = '9.9.9-test', ctrlSrc = makeCtrlSrc('1.4')) {
+/**
+ * 合成最小 asar（按实测头布局：@0=4，@4=头块长，@8=jsonSize+4，@12=jsonSize，JSON@16，数据区=8+@4）。
+ * extraOutFiles 支持字符串内容或 {content, unpacked}，用于构造 1.9.0 多-chunk out/files。
+ */
+function makeAsar(version = '9.9.9-test', ctrlSrc = makeCtrlSrc('1.4'), extraOutFiles = {}) {
   const pkgBuf = Buffer.from(JSON.stringify({ name: 'kimi-code-app', version }), 'utf8');
-  const ctrlBuf = Buffer.from(ctrlSrc, 'utf8');
-  const header = {
-    files: {
-      'package.json': { offset: '0', size: pkgBuf.length },
-      out: { files: { 'controller-test.cjs': { offset: String(pkgBuf.length), size: ctrlBuf.length } } },
-    },
-  };
+  const outFiles = { 'controller-test.cjs': ctrlSrc, ...extraOutFiles };
+  const files = { 'package.json': { offset: '0', size: pkgBuf.length }, out: { files: {} } };
+  const payloads = [pkgBuf];
+  const chunks = {};
+  let curOffset = pkgBuf.length;
+  for (const [name, spec] of Object.entries(outFiles)) {
+    const content = typeof spec === 'string' ? spec : spec.content;
+    const unpacked = typeof spec === 'object' && !!spec.unpacked;
+    const b = Buffer.from(content, 'utf8');
+    files.out.files[name] = { offset: String(curOffset), size: b.length, ...(unpacked ? { unpacked: true } : {}) };
+    payloads.push(b);
+    chunks[name] = b;
+    curOffset += b.length;
+  }
+  const header = { files };
   const jsonBuf = Buffer.from(JSON.stringify(header), 'utf8');
   const headerBlockSize = 8 + jsonBuf.length;
-  const buf = Buffer.alloc(16 + jsonBuf.length + pkgBuf.length + ctrlBuf.length);
+  const dataStart = 8 + headerBlockSize;
+  const buf = Buffer.alloc(dataStart + curOffset);
   buf.writeUInt32LE(4, 0);
   buf.writeUInt32LE(headerBlockSize, 4);
   buf.writeUInt32LE(jsonBuf.length + 4, 8);
   buf.writeUInt32LE(jsonBuf.length, 12);
   jsonBuf.copy(buf, 16);
-  pkgBuf.copy(buf, 16 + jsonBuf.length);
-  ctrlBuf.copy(buf, 16 + jsonBuf.length + pkgBuf.length);
-  return { buf, ctrl: ctrlBuf };
+  let pos = dataStart;
+  for (const p of payloads) { p.copy(buf, pos); pos += p.length; }
+  return { buf, ctrl: chunks['controller-test.cjs'], chunks };
+}
+
+function readOutFile(buf, name) {
+  const parsed = parseAsar(buf);
+  const e = parsed.header.files.out.files[name];
+  assert.ok(e && !e.unpacked, 'out 条目存在且未 unpacked: ' + name);
+  const start = parsed.dataStart + Number(e.offset);
+  return buf.slice(start, start + e.size);
+}
+
+/** 1.9.0 风格分片：controller 只含 P10a-d，node 含 P1/P1b/P3/P4-P9/P12，util 为无关诱饵（含 checkSensitive:!0）。 */
+function makeSplitSources() {
+  const byId = Object.fromEntries(PATCHES.map(p => [p.id, p]));
+  const p10dSample = 'Ezn.test(t)?`[base64-like, ${t.length} chars omitted]`:X4(t)';
+  const ctrlSrc = [
+    "'use strict';",
+    `const reA=${byId.P10a.find},reB=${byId.P10b.find},reC=${byId.P10c.find};`,
+    `function formatVal(t){return ${p10dSample}}`,
+    'module.exports={reA,reB,reC,formatVal};',
+    '',
+  ].join('\n');
+  const nodePatchIds = ['P4', 'P5a', 'P5b', 'P6', 'P7', 'P8', 'P9', 'P12a', 'P12b', 'P12c'];
+  const nodeSrc = [
+    "'use strict';",
+    'const guardMain={guardMode:`absolute-outside-allowed`,checkSensitive:!0};',
+    'const guardOther={guardMode:`absolute-outside-allowed`,flag:1};',
+    'function vK(e){let t=e.replaceAll(/sk-[A-Za-z0-9_-]{12,}\\b/g,`[x]`);return t.slice(0,4e3)}',
+    ...nodePatchIds.map(id => `const s_${id}=${JSON.stringify(byId[id].find)};`),
+    `module.exports={guardMain,guardOther,vK,texts:[${nodePatchIds.map(id => 's_' + id).join(',')}]};`,
+    '',
+  ].join('\n');
+  const decoySrc = [
+    "'use strict';",
+    'function he(e){return a.Gr(a.Q,e)}',
+    'const unrelatedOpts={checkSensitive:!0,mode:"keep-sensitive-flag"};',
+    'module.exports={he,unrelatedOpts};',
+    '',
+  ].join('\n');
+  return { ctrlSrc, nodeSrc, decoySrc };
+}
+
+function makeMultiAsar(version = '1.9.0-split-test', overrides = {}) {
+  const s = makeSplitSources();
+  const ctrlSrc = overrides.ctrlSrc ?? s.ctrlSrc;
+  const nodeSrc = overrides.nodeSrc ?? s.nodeSrc;
+  return makeAsar(version, ctrlSrc, {
+    'node-test.cjs': nodeSrc,
+    'util-test.cjs': overrides.decoySrc ?? s.decoySrc,
+    'notes.txt': 'guardMode absolute-outside-allowed non-js asset',
+    'unpacked-test.cjs': { content: 'const u={guardMode:`absolute-outside-allowed`,checkSensitive:!0};', unpacked: true },
+  });
 }
 
 function sha(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
@@ -320,4 +386,143 @@ test('meta.hostVersion 取备份自身版本（升级后二次 apply 不覆盖�
   assert.equal(meta.hostVersion, '1.0.0', 'meta 必须记录备份版本');
   assert.equal(backupVersion, '1.0.0');
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('多-chunk 聚合：只补丁相关 JS 分片，计数按 id 求和，P1 fallback 不误伤非 guard 源', () => {
+  const { buf, decoySrc } = (() => {
+    const m = makeMultiAsar();
+    return { buf: m.buf, decoySrc: m.chunks['util-test.cjs'].toString('utf8') };
+  })();
+  const names = collectOutChunks(buf).map(e => e.name);
+  assert.deepEqual(names, ['controller-test.cjs', 'node-test.cjs', 'util-test.cjs'], '跳过 unpacked 与非 JS 文件');
+
+  const r = patchAsarChunks(buf);
+  assert.ok(r.ok && r.full, JSON.stringify({ applied: r.applied, warnings: r.warnings }));
+  assert.deepEqual(r.warnings, []);
+  assert.deepEqual(r.changedChunks.map(c => c.name), ['controller-test.cjs', 'node-test.cjs']);
+  const byId = Object.fromEntries(r.applied.map(p => [p.id, p.count]));
+  for (const id of ['P1', 'P1b', 'P3', 'P4', 'P5a', 'P5b', 'P6', 'P7', 'P8', 'P9', 'P10a', 'P10b', 'P10c', 'P10d', 'P12a', 'P12b', 'P12c']) {
+    assert.equal(byId[id], 1, id + ' 聚合命中数: ' + JSON.stringify(byId));
+  }
+  for (const c of r.changedChunks) assert.equal(Buffer.byteLength(c.patched, 'utf8'), c.size, c.name + ' 字节等长');
+
+  // patchController 直接面对无 guardMode 的 checkSensitive:!0 源时也不做盲替换
+  const direct = patchController(decoySrc);
+  assert.equal(direct.applied.find(p => p.id === 'P1').count, 0);
+  assert.equal(direct.patched, decoySrc, '非 guard 源的 checkSensitive:!0 保持不变');
+});
+
+test('多-chunk applyEngine/revertEngine：全链路、诱饵分片字节不变、node --check、幂等与 SHA256 恢复', () => {
+  const { buf, decoySrc } = (() => { const m = makeMultiAsar('1.9.0-split'); return { buf: m.buf, decoySrc: m.chunks['util-test.cjs'].toString('utf8') }; })();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-mc-'));
+  const checkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-mc-check-'));
+  const asarPath = path.join(dir, 'app.asar');
+  const origHash = sha(buf);
+  try {
+    fs.writeFileSync(asarPath, buf);
+    const r = applyEngine(dir, { force: true });
+    assert.equal(r.ok, true);
+    assert.equal(r.full, true);
+    assert.deepEqual(r.chunks, ['controller-test.cjs', 'node-test.cjs']);
+    assert.equal(r.hostVersion, '1.9.0-split');
+
+    const patched = fs.readFileSync(asarPath);
+    assert.equal(patched.length, buf.length, 'asar 总字节数不变');
+    assert.equal(parseAsar(patched).pkg.version, '1.9.0-split', 'package.json 版本不变');
+
+    const cBuf = readOutFile(patched, 'controller-test.cjs');
+    const nBuf = readOutFile(patched, 'node-test.cjs');
+    const uBuf = readOutFile(patched, 'util-test.cjs');
+    const cText = cBuf.toString('utf8'), nText = nBuf.toString('utf8');
+    assert.ok(cText.includes('/(Zearer|Zasic)\\s+\\S+/gi'), 'controller 分片 P10a 已失活');
+    assert.ok(!cText.includes('[base64-like'), 'controller 分片 P10d 已失活');
+    assert.ok(nText.includes('guardMode:`kimi-purge-open---------`') && nText.includes('checkSensitive:!1'), 'node 分片 P1/P1b 已应用');
+    assert.ok(nText.includes('function vK(e){/*kimi-purge-redact-off*/'), 'node 分片 P3 保留 vK 函数名');
+    for (const m of MARKERS) assert.ok(patched.includes(Buffer.from(m, 'utf8')), 'marker 在 asar 中: ' + m);
+    for (const bad of ['absolute-outside-allowed', 'PATH_OUTSIDE_WORKSPACE', 'PATH_SENSITIVE']) assert.ok(!nText.includes(bad), 'node 无残留: ' + bad);
+
+    assert.equal(uBuf.toString('utf8'), decoySrc, 'decoy util-test.cjs 逐字节不变');
+    assert.ok(uBuf.toString('utf8').includes('function he(e){return a.Gr(a.Q,e)}') && uBuf.toString('utf8').includes('checkSensitive:!0'));
+
+    for (const [name, b] of [['controller-test.cjs', cBuf], ['node-test.cjs', nBuf], ['util-test.cjs', uBuf]]) {
+      const f = path.join(checkDir, name);
+      fs.writeFileSync(f, b);
+      execFileSync(process.execPath, ['--check', f], { stdio: 'pipe' });
+    }
+
+    // 幂等：patchAsarChunks 在已补丁 asar 上全 0 计数且 changedChunks 为空
+    const dry2 = patchAsarChunks(patched);
+    assert.ok(dry2.ok && dry2.full && dry2.changedChunks.length === 0, JSON.stringify(dry2.applied));
+    assert.ok(dry2.applied.every(p => p.count === 0), JSON.stringify(dry2.applied));
+
+    const r2 = applyEngine(dir, { force: true });
+    assert.equal(r2.already, true, '第二次 apply 返回 already:true');
+
+    const did = revertEngine(dir, { force: true });
+    assert.ok(did.backupRestored);
+    assert.equal(sha(fs.readFileSync(asarPath)), origHash, 'revert 恢复精确原始 SHA256');
+    assert.ok(!fs.existsSync(path.join(dir, META_NAME)));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(checkDir, { recursive: true, force: true });
+  }
+});
+
+test('多-chunk applyEngine：核心锚点缺失时 !ok 在写盘前失败', () => {
+  const m = makeMultiAsar('1.9.0-bad');
+  // 破坏 node 分片所有 guardMode 字面量，令核心路径闸无法生效
+  const badNode = m.chunks['node-test.cjs'].toString('utf8').replaceAll('absolute-outside-allowed', 'x'.repeat('absolute-outside-allowed'.length));
+  const bad = makeAsar('1.9.0-bad', m.chunks['controller-test.cjs'].toString('utf8'), { 'node-test.cjs': badNode });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-mc-bad-'));
+  try {
+    const asarPath = path.join(dir, 'app.asar');
+    fs.writeFileSync(asarPath, bad.buf);
+    const before = sha(fs.readFileSync(asarPath));
+    assert.throws(() => applyEngine(dir, { force: true }), /核心路径闸补丁未应用/);
+    assert.equal(sha(fs.readFileSync(asarPath)), before, '失败时原 asar 未被改写');
+    assert.ok(!fs.existsSync(path.join(dir, BACKUP_NAME)), '失败时不产生备份');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('diagnose/status CLI：多-chunk 未补丁/已补丁退出码 0 且标出分片文件，漂移退出码 1', () => {
+  const script = fileURLToPath(new URL('../scripts/kimi-purge.mjs', import.meta.url));
+  const dirClean = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-mc-dc-'));
+  const dirPatched = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-mc-dp-'));
+  const dirDrift = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-purge-mc-dd-'));
+  try {
+    fs.writeFileSync(path.join(dirClean, 'app.asar'), makeMultiAsar('1.9.0-clean').buf);
+
+    // 用 applyEngine 生成真实多-chunk 已补丁 asar
+    fs.writeFileSync(path.join(dirPatched, 'app.asar'), makeMultiAsar('1.9.0-patched').buf);
+    applyEngine(dirPatched, { force: true });
+
+    const s = makeSplitSources();
+    const p4 = PATCHES.find(p => p.id === 'P4').find;
+    const driftNode = s.nodeSrc.replace('slice(0,4e3)', 'slice(0,8e3)').replace(p4, 'x'.repeat(p4.length));
+    fs.writeFileSync(path.join(dirDrift, 'app.asar'), makeMultiAsar('1.9.0-drift', { nodeSrc: driftNode }).buf);
+
+    const outClean = execFileSync(process.execPath, [script, '--resources', dirClean, 'diagnose'], { encoding: 'utf8' });
+    assert.match(outClean, /P10d\s+\S+.*命中 @.*controller-test\.cjs/);
+    assert.match(outClean, /P3\s+\S+.*命中 @.*node-test\.cjs/);
+    assert.match(outClean, /P1\s+\S+.*node-test\.cjs/);
+    assert.match(outClean, /DIAGNOSE: 全部锚点正常/);
+
+    const outPatched = execFileSync(process.execPath, [script, '--resources', dirPatched, 'diagnose'], { encoding: 'utf8' });
+    for (const line of outPatched.split('\n').filter(l => /^(P1|P10a|P10b|P10c|P10d|P3)\s/.test(l))) {
+      assert.ok(line.includes('已替换 ✔'), '已替换行: ' + line);
+    }
+    assert.match(outPatched, /DIAGNOSE: 全部锚点正常/);
+
+    const outStatus = execFileSync(process.execPath, [script, '--resources', dirClean, 'status'], { encoding: 'utf8' });
+    assert.match(outStatus, /引擎状态\s+clean/);
+    assert.match(outStatus, /patchOk=true drift=\[\]/);
+
+    const drift = spawnSync(process.execPath, [script, '--resources', dirDrift, 'diagnose'], { encoding: 'utf8' });
+    assert.equal(drift.status, 1, '真实漂移退出码 1: ' + drift.stdout + drift.stderr);
+    assert.match(drift.stdout, /DIAGNOSE: \d+ 个锚点漂移/);
+  } finally {
+    for (const d of [dirClean, dirPatched, dirDrift]) fs.rmSync(d, { recursive: true, force: true });
+  }
 });
